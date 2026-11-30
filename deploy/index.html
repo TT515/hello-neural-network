@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <title>Hello, Neural Network</title>
+    <style>
+      html, body {
+        margin: 0; height: 100%; background: #f4f1ea; overflow: hidden;
+        overscroll-behavior: none; touch-action: none; user-select: none; -webkit-user-select: none;
+        -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
+      }
+      canvas { display: block; width: 100vw; height: 100vh; height: 100dvh; outline: none; touch-action: none; }
+      #status {
+        position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; white-space: pre-line;
+        font: 16px/1.4 monospace; color: #1d1d1f; padding: 16px; text-align: center;
+      }
+      #status[hidden] { display: none; }
+      #status.ready { cursor: pointer; background: #f4f1ea; font-size: 22px; letter-spacing: 0.08em; }
+
+      /* A text box the game asks for (name, chat questions) */
+      #ask[hidden] { display: none; }
+      #ask {
+        position: fixed; inset: 0; z-index: 5; display: flex; align-items: center; justify-content: center;
+        background: rgba(29, 29, 31, 0.35); padding: 16px;
+      }
+      #ask form {
+        background: #f4f1ea; border: 3px solid #1d1d1f; padding: 20px; width: min(520px, 100%);
+        font: 18px/1.4 monospace; color: #1d1d1f; display: flex; flex-direction: column; gap: 14px;
+      }
+      #ask input {
+        font: 20px monospace; padding: 8px; border: 2px solid #1d1d1f; background: #fffdf8; color: #1d1d1f;
+        user-select: text; -webkit-user-select: text;
+      }
+      #ask .buttons { display: flex; justify-content: flex-end; gap: 12px; }
+      #ask button {
+        font: 16px monospace; letter-spacing: 0.06em; padding: 8px 16px; background: #f4f1ea;
+        border: 2px solid #1d1d1f; color: #1d1d1f; cursor: pointer;
+      }
+
+      /* Phones play sideways */
+      #rotate {
+        display: none; position: fixed; inset: 0; z-index: 10; background: #f4f1ea;
+        align-items: center; justify-content: center; text-align: center; padding: 24px;
+        font: 20px/1.5 monospace; letter-spacing: 0.08em; color: #1d1d1f;
+      }
+      @media (orientation: portrait) and (pointer: coarse) { #rotate { display: flex; } }
+    </style>
+  </head>
+  <body>
+    <canvas id="game" tabindex="0"></canvas>
+    <div id="status">Loading…</div>
+    <div id="ask" hidden>
+      <form>
+        <label for="askInput" id="askLabel"></label>
+        <input id="askInput" maxlength="60" autocomplete="off" autocapitalize="words" enterkeyhint="done">
+        <div class="buttons"><button type="button" id="askCancel">CANCEL</button><button type="submit">OK</button></div>
+      </form>
+    </div>
+    <div id="rotate">TURN YOUR PHONE SIDEWAYS TO PLAY</div>
+    <script type="module">
+      // WebChuGL runs the ChucK game in src/ (all game logic, graphics and sound stay in ChucK)
+      const WEBCHUGL = "https://cdn.jsdelivr.net/npm/webchugl@0.3.1/+esm";
+      const SRC = "../src/";
+      const MAIN = "main.ck";
+      const RELOAD = "hnn-reload";
+      const CHUGINS = ["https://ccrma.stanford.edu/~hoangben/webchugl/chugins/PitchTrack.chug.wasm"];
+
+      const canvas = document.getElementById("game");
+      const statusBox = document.getElementById("status");
+      const showStatus = (text) => { statusBox.textContent = text; statusBox.hidden = !text; };
+      const isTouch = matchMedia("(pointer: coarse)").matches;
+
+      // Ask for a line of text in a real text box (so phone keyboards open), then hand it to ChucK
+      const askBox = document.getElementById("ask");
+      const askForm = askBox.querySelector("form");
+      const askInput = document.getElementById("askInput");
+      function askText(prompt) {
+        document.getElementById("askLabel").textContent = prompt;
+        askInput.value = "";
+        askBox.hidden = false;
+        askInput.focus();
+        return new Promise((resolve) => {
+          const finish = (text) => {
+            askBox.hidden = true;
+            askForm.onsubmit = null;
+            document.getElementById("askCancel").onclick = null;
+            canvas.focus();
+            resolve(text);
+          };
+          askForm.onsubmit = (event) => { event.preventDefault(); finish(askInput.value); };
+          document.getElementById("askCancel").onclick = () => finish("");
+        });
+      }
+      // Keep the game's keyboard handling from swallowing keys typed into the box
+      for (const type of ["keydown", "keypress", "keyup"]) {
+        addEventListener(type, (event) => {
+          if (event.target === askInput) event.stopImmediatePropagation();
+        }, { capture: true });
+      }
+
+      // Service workers (and so the game) need https; switch over if the address was typed as http
+      if (location.protocol === "http:" && !["localhost", "127.0.0.1", "[::1]"].includes(location.hostname))
+        location.replace("https:" + location.href.slice("http:".length));
+
+      // Touch: the game reads the mouse, and a tap's own mouse events arrive together, too fast for a
+      // frame to see the press. So turn each touch into mouse events and hold the press briefly.
+      function mouse(type, touch, buttons) {
+        canvas.dispatchEvent(new MouseEvent(type, {
+          bubbles: true, cancelable: true, view: window, button: 0, buttons,
+          clientX: touch.clientX, clientY: touch.clientY, screenX: touch.screenX, screenY: touch.screenY,
+        }));
+      }
+      let touchId = null;
+      const ownTouch = (event) => [...event.changedTouches].find((t) => t.identifier === touchId);
+      addEventListener("touchstart", (event) => {
+        if (event.target !== canvas) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (touchId !== null) return;
+        const touch = event.changedTouches[0];
+        touchId = touch.identifier;
+        mouse("mousemove", touch, 0);
+        mouse("mousedown", touch, 1);
+      }, { capture: true, passive: false });
+      addEventListener("touchmove", (event) => {
+        if (event.target !== canvas) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const touch = ownTouch(event);
+        if (touch) mouse("mousemove", touch, 1);
+      }, { capture: true, passive: false });
+      const endTouch = (event) => {
+        if (event.target !== canvas) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const touch = ownTouch(event);
+        if (!touch) return;
+        touchId = null;
+        setTimeout(() => mouse("mouseup", touch, 0), 80);
+      };
+      addEventListener("touchend", endTouch, { capture: true, passive: false });
+      addEventListener("touchcancel", endTouch, { capture: true, passive: false });
+
+      // WebChuGL needs cross-origin isolation, which the service worker adds as headers. Chrome
+      // supports COEP credentialless; Safari (iPhone, iPad, Mac) and others need require-corp.
+      const COEP = "credentialless" in HTMLIFrameElement.prototype ? "credentialless" : "require-corp";
+
+      // Wait until the worker with this script URL is the active one (an older one may be in place)
+      function activeWorker(registration, url) {
+        return new Promise((resolve) => {
+          const check = () => {
+            if (registration.active?.scriptURL === url) resolve();
+          };
+          const watch = (worker) => worker?.addEventListener("statechange", check);
+          check();
+          watch(registration.installing);
+          watch(registration.waiting);
+          registration.addEventListener("updatefound", () => watch(registration.installing));
+          setTimeout(resolve, 5000);
+        });
+      }
+
+      // Register the worker and reload once so it can add its headers to this page.
+      // Returns "" once isolated, or why it is not.
+      async function isolate() {
+        if (crossOriginIsolated) return "";
+        if (!isSecureContext) return "This page has to be opened with an https:// address.";
+        if (!navigator.serviceWorker)
+          return "This browser has service workers turned off, which private browsing does. Open the page in a normal window.";
+        const url = new URL("sw.js?coep=" + COEP, location.href).href;
+        try {
+          const registration = await navigator.serviceWorker.register(url);
+          await activeWorker(registration, url);
+        } catch (error) {
+          return "The browser would not start the page's service worker (" + error.message + ").";
+        }
+        if (!sessionStorage.getItem(RELOAD)) {
+          sessionStorage.setItem(RELOAD, "1");
+          location.reload();
+          await new Promise(() => {});
+        }
+        sessionStorage.removeItem(RELOAD); // so reloading by hand tries again
+        return "The browser did not turn on cross-origin isolation, which the game's audio needs. Reload the page once more.";
+      }
+
+      // Details to send the developer if the game will not start
+      function details() {
+        const worker = navigator.serviceWorker?.controller?.scriptURL.split("/").pop() ?? "none";
+        return `[isolated ${crossOriginIsolated} · secure ${isSecureContext} · worker ${worker} · coep ${COEP} · ${navigator.userAgent}]`;
+      }
+
+      // Resolve an import against the folder of the file that imports it
+      function resolvePath(folder, path) {
+        const parts = [];
+        for (const part of (folder + path).split("/")) {
+          if (part === "..") parts.pop();
+          else if (part !== "." && part !== "") parts.push(part);
+        }
+        return parts.join("/");
+      }
+
+      // Fetch a .ck file and everything it imports
+      async function collectFiles(path, files = new Map()) {
+        if (files.has(path)) return files;
+        files.set(path, null);
+        // Always check the server for a newer copy (a plain reload can keep using cached game files)
+        const response = await fetch(SRC + path, { cache: "no-cache" });
+        if (!response.ok) throw new Error(`could not load ${path}`);
+        if (!path.endsWith(".ck")) {
+          files.set(path, new Uint8Array(await response.arrayBuffer()));
+          return files;
+        }
+        const text = await response.text();
+        files.set(path, text);
+        const folder = path.slice(0, path.lastIndexOf("/") + 1);
+        const imports = [...text.matchAll(/^[ \t]*@import\s+"([^"]+)"/gm)].map(
+          ([, target]) => resolvePath(folder, target),
+        );
+        await Promise.all(
+          imports.map((target) => collectFiles(/\.\w+$/.test(target) ? target : target + ".ck", files)),
+        );
+        return files;
+      }
+
+      async function start() {
+        if (location.protocol === "file:")
+          return showStatus("Serve the project folder (e.g. python3 -m http.server 8000) and open localhost:8000/deploy/.");
+        if (!navigator.gpu)
+          return showStatus("This game needs a browser with WebGPU: Chrome or Edge (desktop or Android), or Safari 26 on iPhone, iPad and Mac.");
+        const problem = await isolate();
+        if (problem) return showStatus(problem + "\n\n" + details());
+        sessionStorage.removeItem(RELOAD);
+
+        showStatus("Loading WebChuGL…");
+        const files = await collectFiles(MAIN);
+        const { default: ChuGL } = await import(WEBCHUGL);
+        const ck = await ChuGL.init({
+          canvas,
+          serviceWorker: false,
+          chugins: CHUGINS,
+          onProgress: (percent) => showStatus(`Loading WebChuGL… ${Math.round(percent)}%`),
+          onError: (message) => console.error(message),
+        });
+        ck.chuckPrint = (message) => console.log(message);
+        for (const [path, data] of files) ck.createFile("/" + path, data);
+        ck.createFile("/web", "1"); // tells the game it is running in a browser
+        // Browsers start audio (and ChucK time) and allow the microphone only after a click
+        showStatus(isTouch ? "TAP TO BEGIN" : "CLICK TO BEGIN");
+        statusBox.classList.add("ready");
+        await new Promise((resolve) => statusBox.addEventListener("click", () => {
+          // Phones get the whole screen where the browser allows it
+          if (isTouch) document.documentElement.requestFullscreen?.().catch(() => {});
+          resolve();
+        }, { once: true }));
+        statusBox.classList.remove("ready");
+        await ck.audioContext?.resume();
+        ck.requestMicrophone().catch(() => console.warn("No microphone: Record will not hear anything."));
+
+        // The song is an MP3; the browser decodes it into a WAV that ChucK's SndBuf can play
+        showStatus("Loading the song…");
+        await ck.loadAudio(SRC + "song.mp3", "/song.wav").catch(() => console.warn("Could not load the song."));
+
+        const result = await ck.runFile("/" + MAIN);
+        showStatus(result.error ? "The game did not compile (see the browser console)." : "");
+        canvas.focus();
+
+        // The game asks for text through these globals (see main.ck)
+        ck.startListeningForEvent("typeRequest", async () => {
+          const text = await askText(await ck.getString("typePrompt"));
+          ck.setString("typedText", text);
+          ck.broadcastEvent("typed");
+        });
+      }
+
+      start().catch((error) => showStatus("Could not start the game: " + error.message));
+    </script>
+  </body>
+</html>
